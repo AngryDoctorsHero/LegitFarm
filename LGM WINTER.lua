@@ -20633,7 +20633,7 @@ PlotTab:CreateButton({
 -- ReplicatedStorage.Modules.EventService.WinterEventService.SeasonalMinigameState (HasOngoingMinigame, CurrentMinigameIndex
 -- 1-4 = Arctic Art, Frosty Friends, Snowball Skirmish, Skating Spotlight, PrepMinigameIndex 60 s before a start, Group_Tasks,
 -- DataValues.<UserId>_Tasks); each minigame is 180 s of play + 120 s of break, from server time. Every action is the game's
--- own interaction (InteractionHandler registry) / QTE / snowball click, never a direct server call.
+-- own interaction (InteractionHandler registry) / QTE / snowball throw, never a direct server call.
 NC.winter = (function()
     local W = { on = false, gen = 0 }
     local ORDER = { "ArcticArt", "FrostyFriends", "SnowballSkirmish", "SkatingSpotlight" }
@@ -20650,7 +20650,6 @@ NC.winter = (function()
         { AgentRadius = 1.5, AgentHeight = 5, AgentCanJump = false },
     }
     local CollectionService = game:GetService("CollectionService")
-    local UserInputService = game:GetService("UserInputService")
     local statusLabel, lastText
     local WEH, Equipment, QTEMod
     local qteConn
@@ -20734,8 +20733,8 @@ NC.winter = (function()
         return ok and e or nil
     end
 
-    -- the child of a minigame spot that carries the game's interaction. Found live: a pile spot held 3 "SnowballPile"
-    -- models and only one was registered (FindFirstChild gave a leftover one, so "Take" never ran)
+    -- the child of a minigame spot that carries the game's interaction. Found live: a spot can hold several models of the
+    -- same name with only one registered (FindFirstChild gave a leftover one, so the interaction never ran)
     local function liveChild(o, name)
         local reg = getInteractRegistry()
         local first
@@ -20820,7 +20819,7 @@ NC.winter = (function()
         end
     end
 
-    -- Found live: the minigame props (citizens, bags, ice blocks, snowball piles, snowball citizens) are made on this
+    -- Found live: the minigame props (citizens, bags, ice blocks) are made on this
     -- client only, solid, and pathfinding does not see them (a path planned across a citizen went straight through it),
     -- so the walk climbed onto citizens / bags and ran into ice blocks. They are collected here as circles and the planned
     -- line is bent round them before walking (never a reaction while walking)
@@ -20828,8 +20827,6 @@ NC.winter = (function()
         { "FrostyFriends:NPC", "NPC" },
         { "FrostyFriends:Bag", "Bag" },
         { "ArcticArt:IceBlock", "IceBlock" },
-        { "SnowballSkirmish:NPC", "NPC" },
-        { "SnowballSkirmish:SnowballPile", "SnowballPile" },
     }
     -- a served / hit citizen is taken off its spot for ~5 s and put back there (seen live: the walk went through the
     -- empty spot and climbed the citizen when it came back), so a citizen's spot stays blocked while it is away
@@ -21615,209 +21612,759 @@ NC.winter = (function()
         until not alive(g) or os.clock() - t0 > 3
     end
 
-    -- the game's own snowball click (the InputBegan listener SnowballSkirmishHandler connects while a snowball is held).
-    -- Found live: from this script's thread getconnections shows that listener without its function (55 of 59 had none);
-    -- read as the game's scripts (identity 2) it is there, so it is looked up and run as identity 2
-    local function snowballClick()
-        local fn
-        if setIdentity then
-            pcall(setIdentity, 2)
-        end
-        pcall(function()
-            for _, c in ipairs(getconnections(UserInputService.InputBegan)) do
-                local f = c.Function
-                if f and islclosure(f) and not isexecutorclosure(f) then
-                    local s = debug.info(f, "s")
-                    if s and s:find("SnowballSkirmishHandler", 1, true) then
-                        fn = f
-                    end
-                end
-            end
-            if fn then
-                task.spawn(fn, { UserInputType = Enum.UserInputType.MouseButton1, KeyCode = Enum.KeyCode.Unknown }, false)
-            end
-        end)
-        if setIdentity and UI_IDENTITY then
-            pcall(setIdentity, UI_IDENTITY)
-        end
-        return fn ~= nil
-    end
+    -- Snowball Skirmish. Found live (SnowballSkirmishHandler / SnowballSkirmishService and 46 logged throws): a throw
+    -- sends only { Type = "SnowballSkirmish:ThrowSnowball" }, no aim data. The server picks the citizen from where the
+    -- character stands and faces: a near one in front (hit up to 27 degrees off, never at 46 or more) within 30 studs (hit
+    -- at 29.4, never from 30.3). The citizens on the forts (4.5 studs higher) were hit from the ground at 10-18 studs and
+    -- missed at 22+. So: stand on the ground at the middle of the range with a clear line, face the citizen, throw.
+    -- The forts, rocks and bushes are made on this client, so walking uses its own grid of the ground a character can
+    -- really stand on (inside the area only); PathfindingService's path is used when it stays on that ground.
+    local snow = (function()
+        local ITEM = "SnowballSkirmishSnowball"
+        local CELL, EDGE = 1.5, 2.5 -- grid size, studs kept inside the TouchCollider
+        local SAFE, TOO_CLOSE, KEEP = 6, 4.5, 3.8 -- throwing distance floor, step back under, citizen radius on paths
+        local grid, gridKey = {}, nil
+        local side, done, tries, missed = "left", {}, {}, {} -- missed: citizen spot -> places a throw failed from
+        local lastGood, lastLeft = os.clock(), 0
+        local gy = 0 -- the area's ground level (AreaAssets.Origin)
+        local autoJumpWas
+        local rayParams = RaycastParams.new()
+        rayParams.FilterType = Enum.RaycastFilterType.Exclude
+        rayParams.RespectCanCollide = true
+        local overParams = OverlapParams.new()
+        overParams.FilterType = Enum.RaycastFilterType.Exclude
+        overParams.RespectCanCollide = true
+        local shotParams = RaycastParams.new()
+        shotParams.FilterType = Enum.RaycastFilterType.Exclude
 
-    -- Snowball Skirmish: SnowballSkirmish:SnowballPile spots ("SnowballPile", Count 0-5; "I_Take" gives the
-    -- SnowballSkirmishSnowball) and SnowballSkirmish:NPC spots ("NPC", Hit, Special = VIP). Found live: the throw hits
-    -- the citizen the character faces (the server picks it), so the character walks up facing it, then clicks
-    local function snowballStep(g, root, hum)
-        local held = equipped()
-        if not (held and held.Name == "SnowballSkirmishSnowball") then
-            local best, bs
+        -- seconds of this round still to play, from the game's own clock (0 = not being played)
+        local function remaining()
+            local ok, left = pcall(function()
+                local S = WEH.SeasonalMinigames
+                local i, e, active = S.Service:ResolveCycle()
+                return (active and ORDER[i] == "SnowballSkirmish") and S.Config.MinigameDuration - e or 0
+            end)
+            return ok and left or 0
+        end
+        local function over(g)
+            return not alive(g) or current() ~= "SnowballSkirmish" or remaining() <= 0
+        end
+
+        local function assets()
+            local a = workspace:FindFirstChild("_game")
+            a = a and a:FindFirstChild("SeasonalMinigamesArea")
+            return a and a:FindFirstChild("AreaAssets")
+        end
+
+        -- what the ground / space tests look through: players, the snowballs, the citizens and the piles
+        local function refreshFilters()
+            local list = { workspace:FindFirstChild("MouseIgnore") }
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p.Character then
+                    table.insert(list, p.Character)
+                end
+            end
+            local shot = table.clone(list)
             for _, o in ipairs(CollectionService:GetTagged("SnowballSkirmish:SnowballPile")) do
-                local pile = liveChild(o, "SnowballPile")
-                if pile and (o:GetAttribute("Count") or 5) > 0 and not o:GetAttribute("Disabled")
-                    and not o:GetAttribute("Destroying") and not (bad[pile] and bad[pile] > os.clock()) then
-                    local d = flatDist(o.Position, root.Position)
-                    if not bs or d < bs then
-                        best, bs = o, d
+                table.insert(list, o)
+                table.insert(shot, o)
+            end
+            for _, o in ipairs(CollectionService:GetTagged("SnowballSkirmish:NPC")) do
+                table.insert(list, o)
+            end
+            rayParams.FilterDescendantsInstances = list
+            overParams.FilterDescendantsInstances = list
+            shotParams.FilterDescendantsInstances = shot
+        end
+
+        local function floorAt(p)
+            local h = workspace:Raycast(Vector3.new(p.X, gy + 5.6, p.Z), Vector3.new(0, -10, 0), rayParams)
+            return h and h.Position.Y
+        end
+
+        -- grid over the area (its own axes): cell indices of a point, the middle of a cell
+        local function cellOfPoint(p)
+            local col = collider()
+            local rel = col.CFrame:PointToObjectSpace(p)
+            return math.floor((rel.X + col.Size.X / 2 - EDGE) / CELL), math.floor((rel.Z + col.Size.Z / 2 - EDGE) / CELL)
+        end
+        local function cellPoint(ix, iz, y)
+            local col = collider()
+            local p = col.CFrame:PointToWorldSpace(Vector3.new(-col.Size.X / 2 + EDGE + (ix + 0.5) * CELL, 0,
+                -col.Size.Z / 2 + EDGE + (iz + 0.5) * CELL))
+            return Vector3.new(p.X, y, p.Z)
+        end
+        -- ground a character stands on: floor at ground level (never a rock or a fort), nothing solid from knee to head.
+        -- Measured live: a clearance box 2.4 wide closed the way to every spot with a clear line to the left fort's
+        -- citizen; 1.6 wide leaves it open
+        local function standable(ix, iz)
+            local key = ix * 1000 + iz
+            local v = grid[key]
+            if v == nil then
+                local col = collider()
+                v = false
+                if ix >= 0 and iz >= 0 and (ix + 1) * CELL <= col.Size.X - 2 * EDGE and (iz + 1) * CELL <= col.Size.Z - 2 * EDGE then
+                    local p = cellPoint(ix, iz, gy)
+                    local y = floorAt(p)
+                    v = y ~= nil and y <= gy + 1.5
+                        and #workspace:GetPartBoundsInBox(CFrame.new(p.X, y + 2.9, p.Z), Vector3.new(1.6, 3.6, 1.6), overParams) == 0
+                end
+                grid[key] = v
+            end
+            return v
+        end
+
+        local function citizens()
+            local col = collider()
+            local list = {}
+            for _, o in ipairs(CollectionService:GetTagged("SnowballSkirmish:NPC")) do
+                local m = o:FindFirstChild("NPC")
+                local hrp = m and m:FindFirstChild("HumanoidRootPart")
+                table.insert(list, {
+                    o = o,
+                    m = m,
+                    p = hrp and hrp.Position or o.Position + Vector3.new(0, 3.2, 0),
+                    up = o.Position.Y - gy > 2, -- on a fort
+                    ready = hrp ~= nil and not m:GetAttribute("Hit") and not o:GetAttribute("Destroying"),
+                    vip = m ~= nil and m:GetAttribute("Special") == true,
+                    -- left = the area's -Z half (on the left walking in from the walkway), right = the +Z half
+                    side = col.CFrame:PointToObjectSpace(o.Position).Z < 0 and "left" or "right",
+                })
+            end
+            return list
+        end
+        -- circles never walked through: every ground citizen's spot (also while it respawns) and the piles. One that
+        -- `from` is already inside shrinks, so it can be left but never walked further into
+        local function blockers(from)
+            local out = {}
+            for _, o in ipairs(CollectionService:GetTagged("SnowballSkirmish:NPC")) do
+                if o.Position.Y - gy <= 2 then
+                    table.insert(out, { p = o.Position, r = KEEP })
+                end
+            end
+            for _, o in ipairs(CollectionService:GetTagged("SnowballSkirmish:SnowballPile")) do
+                if o.Position.Y - gy <= 2 then
+                    table.insert(out, { p = o.Position, r = 2 })
+                end
+            end
+            for _, o in ipairs(from and out or {}) do
+                local d = flatDist(from, o.p)
+                if d < o.r then
+                    o.r = math.max(d - 0.3, 0)
+                end
+            end
+            return out
+        end
+        local function clearOf(p, obs)
+            for _, o in ipairs(obs) do
+                if flatDist(p, o.p) < o.r then
+                    return false
+                end
+            end
+            return true
+        end
+        local function freePoint(p, obs)
+            local ix, iz = cellOfPoint(p)
+            return standable(ix, iz) and clearOf(p, obs)
+        end
+        local function nearestCitizen(p)
+            local d = math.huge
+            for _, o in ipairs(CollectionService:GetTagged("SnowballSkirmish:NPC")) do
+                if o.Position.Y - gy <= 2 then
+                    d = math.min(d, flatDist(p, o.Position))
+                end
+            end
+            return d
+        end
+        local function nearestFree(p, obs, ok)
+            local cx, cz = cellOfPoint(p)
+            for r = 0, 12 do
+                local best, bd
+                for dx = -r, r do
+                    for dz = -r, r do
+                        if math.max(math.abs(dx), math.abs(dz)) == r and standable(cx + dx, cz + dz) then
+                            local q = cellPoint(cx + dx, cz + dz, p.Y)
+                            local d = flatDist(p, q)
+                            if clearOf(q, obs) and (not ok or ok(q)) and (not bd or d < bd) then
+                                best, bd = q, d
+                            end
+                        end
                     end
                 end
-            end
-            if not best then
-                setStatus("Snowball Skirmish: waiting for a snowball pile (" .. timeText() .. ")")
-                task.wait(0.5)
-                return
-            end
-            local pile = liveChild(best, "SnowballPile")
-            setStatus("Snowball Skirmish: taking a snowball (" .. tasksText() .. ", " .. timeText() .. ")")
-            if not walk(best.Position, function(p)
-                return flatDist(p, best.Position) <= 6
-            end, g, notStill("SnowballSkirmish")) then
-                bad[pile] = os.clock() + 5
-                return
-            end
-            stopWalk()
-            pause(0.15, 0.35)
-            if not interact(pile, "I_Take") then
-                bad[pile] = os.clock() + 3
-                return
-            end
-            local t0 = os.clock()
-            repeat
-                task.wait(0.1)
-                local e = equipped()
-                if e and e.Name == "SnowballSkirmishSnowball" then
-                    break
+                if best then
+                    return best
                 end
-            until not alive(g) or os.clock() - t0 > 3
-            return
-        end
-        -- Found live (each throw logged): throws at citizens up on the Ice Castle (2-3.6 studs higher) missed because the
-        -- castle wall (Decor.Fencing.IceCastle) was in the line and the face step was blocked by it (34-45 degrees off),
-        -- not because of the height: the snowball homes in on its target (SnowballSkirmishService.ThrowSnowball steers its
-        -- velocity at the target's position), so any height is hit from a spot with a clear line. So every participating
-        -- citizen is a target (VIPs first); the throw is made from a spot round it (on the character's own floor, outside
-        -- the props) with a clear line to it, after facing it; a miss leaves that citizen for 8 s
-        local function npcPoint(o, m)
-            local hrp = m:FindFirstChild("HumanoidRootPart")
-            return hrp and hrp.Position or o.Position
-        end
-        local assets = workspace:FindFirstChild("_game")
-        assets = assets and assets:FindFirstChild("SeasonalMinigamesArea")
-        assets = assets and assets:FindFirstChild("AreaAssets")
-        local function clearShot(from, m, q)
-            if not assets then
-                return true
-            end
-            castParams.FilterDescendantsInstances = { assets }
-            local a = from + Vector3.new(0, 1.5, 0)
-            local h = workspace:Raycast(a, q - a, castParams)
-            return h == nil or h.Instance:IsDescendantOf(m)
-        end
-        -- candidates nearest first (a VIP counts 40 studs nearer); the first few get a throw spot looked for
-        local cands = {}
-        for _, o in ipairs(CollectionService:GetTagged("SnowballSkirmish:NPC")) do
-            local m = o:FindFirstChild("NPC")
-            if m and not m:GetAttribute("Hit") and not o:GetAttribute("Destroying") and not (bad[m] and bad[m] > os.clock()) then
-                table.insert(cands, { o = o, m = m, s = flatDist(o.Position, root.Position) - (m:GetAttribute("Special") and 40 or 0) })
             end
         end
-        table.sort(cands, function(a, b)
-            return a.s < b.s
-        end)
-        local ref = floorY(root.Position)
-        local obs = propObstacles()
-        local best, spot
-        for i = 1, math.min(#cands, 4) do
-            local c = cands[i]
-            local q = npcPoint(c.o, c.m)
-            local need = math.abs(q.Y - root.Position.Y) > 1 and math.clamp(math.abs(q.Y - root.Position.Y) * 4, 7, 20) or 0
-            local here = flatDist(root.Position, q)
-            if here <= math.max(11, need + 4) and here >= need and clearShot(root.Position, c.m, q) then
-                best, spot = c, nil -- already in a good spot
-                break
+
+        local function lineFree(a, b, obs)
+            local d = flatDist(a, b)
+            for i = 1, math.ceil(d / 0.75) do
+                if not freePoint(a:Lerp(b, math.min(i * 0.75 / d, 1)), obs) then
+                    return false
+                end
             end
-            local bd
-            -- found live: from 7 studs a citizen 4.2 studs higher (about 31 degrees up) or 1.9 lower was missed even in
-            -- clear sight and faced, while level ones were hit; a higher / lower citizen is thrown at from far enough that
-            -- it is only ~14 degrees off level (4 x the height difference, 7-20 studs)
-            local dy = math.abs(q.Y - root.Position.Y)
-            local base = dy > 1 and math.clamp(dy * 4, 7, 20) or 7
-            for _, r in ipairs({ base, base + 2, base + 4 }) do
-                for k = 0, 11 do
-                    local ang = k * math.pi / 6
-                    local pt = Vector3.new(q.X + math.cos(ang) * r, root.Position.Y, q.Z + math.sin(ang) * r)
-                    if freeSpot(pt, ref, obs) then
-                        local y = floorY(pt)
-                        if y and clearShot(Vector3.new(pt.X, y + 3, pt.Z), c.m, q) then
-                            local d = flatDist(pt, root.Position)
-                            if not bd or d < bd then
-                                bd, spot = d, pt
+            return true
+        end
+
+        -- A* over the grid (8 ways, no corner cutting)
+        local function gridPath(from, to, obs)
+            local sx, sz = cellOfPoint(from)
+            local tx, tz = cellOfPoint(to)
+            local function key(x, z)
+                return x * 1000 + z
+            end
+            local function free(x, z)
+                -- (the goal's own cell: its middle can be just inside a circle the goal itself is outside of)
+                return standable(x, z) and ((x == tx and z == tz) or clearOf(cellPoint(x, z, from.Y), obs))
+            end
+            local heap = {}
+            local function push(f, x, z)
+                table.insert(heap, { f, x, z })
+                local i = #heap
+                while i > 1 and heap[i // 2][1] > heap[i][1] do
+                    heap[i], heap[i // 2] = heap[i // 2], heap[i]
+                    i //= 2
+                end
+            end
+            local function pop()
+                local top, last = heap[1], table.remove(heap)
+                if #heap > 0 then
+                    heap[1] = last
+                    local i = 1
+                    while true do
+                        local m = i
+                        for c = i * 2, i * 2 + 1 do
+                            if heap[c] and heap[c][1] < heap[m][1] then
+                                m = c
+                            end
+                        end
+                        if m == i then
+                            break
+                        end
+                        heap[i], heap[m] = heap[m], heap[i]
+                        i = m
+                    end
+                end
+                return top
+            end
+            local cost, came, closed = { [key(sx, sz)] = 0 }, {}, {}
+            push(0, sx, sz)
+            local count = 0
+            while #heap > 0 and count < 5000 do
+                local _, x, z = table.unpack(pop())
+                local k = key(x, z)
+                if x == tx and z == tz then
+                    local pts = { to }
+                    local c = came[k]
+                    while c do
+                        table.insert(pts, 1, cellPoint(c[1], c[2], from.Y))
+                        c = came[key(c[1], c[2])]
+                    end
+                    pts[1] = from
+                    if #pts < 2 then
+                        pts = { from, to }
+                    end
+                    local out, i = { from }, 1
+                    while i < #pts do
+                        local j = #pts
+                        while j > i + 1 and not lineFree(pts[i], pts[j], obs) do
+                            j -= 1
+                        end
+                        table.insert(out, pts[j])
+                        i = j
+                    end
+                    return out
+                end
+                if not closed[k] then
+                    closed[k] = true
+                    count += 1
+                    for dx = -1, 1 do
+                        for dz = -1, 1 do
+                            local nx, nz = x + dx, z + dz
+                            if (dx ~= 0 or dz ~= 0) and free(nx, nz) and (dx == 0 or dz == 0 or (free(x + dx, z) and free(x, z + dz))) then
+                                local nk = key(nx, nz)
+                                local c = cost[k] + ((dx ~= 0 and dz ~= 0) and 1.414 or 1)
+                                if not cost[nk] or c < cost[nk] then
+                                    cost[nk], came[nk] = c, { x, z }
+                                    push(c + math.sqrt((nx - tx) ^ 2 + (nz - tz) ^ 2), nx, nz)
+                                end
                             end
                         end
                     end
                 end
             end
-            if spot then
-                best = c
-                break
+        end
+
+        local function findPath(from, to, obs)
+            if lineFree(from, to, obs) then
+                return { from, to }
             end
-            bad[c.m] = os.clock() + 4 -- no spot with a clear line to it right now
+            local wps = plan(from, to)
+            if wps then
+                local line, good = { from }, true
+                for i = 2, #wps do
+                    local p = wps[i].Position
+                    if not lineFree(line[#line], p, obs) then
+                        good = false
+                        break
+                    end
+                    table.insert(line, p)
+                end
+                if good and #line > 1 then
+                    return line
+                end
+            end
+            return gridPath(from, to, obs)
         end
-        if not best then
-            setStatus("Snowball Skirmish: waiting for a citizen in sight (" .. timeText() .. ")")
-            task.wait(0.3)
-            return
-        end
-        local o, m = best.o, best.m
-        setStatus("Snowball Skirmish: throwing at " .. (m:GetAttribute("Special") and "a VIP" or "a citizen")
-            .. " (" .. tasksText() .. ", " .. timeText() .. ")")
-        if spot and not walk(spot, function(p)
-            return flatDist(p, spot) <= 1.2
-        end, g, function()
-            return current() ~= "SnowballSkirmish" or m:GetAttribute("Hit") == true
-        end) then
-            bad[m] = os.clock() + 6
-            return
-        end
-        if m:GetAttribute("Hit") then
-            return
-        end
-        -- face it: short steps straight at it until the character looks right at it (within ~5 degrees; live, the
-        -- throws went off at the old 12-degree limit while the character was still turning)
-        local q = npcPoint(o, m)
-        local dir = Vector3.new(q.X - root.Position.X, 0, q.Z - root.Position.Z)
-        local faced = dir.Magnitude <= 0.1
-        if not faced then
-            dir = dir.Unit
-            local t0 = os.clock()
-            while alive(g) and os.clock() - t0 < 1.5 do
-                local lv = root.CFrame.LookVector
-                if Vector3.new(lv.X, 0, lv.Z).Unit:Dot(dir) > 0.996 then
-                    faced = true
+
+        -- Humanoid:MoveTo toward a point 2 studs ahead on the path. No headway for 0.8 s: planned again; the second time
+        -- the ground ahead is left out of the grid and the character jumps (only when really stuck)
+        local function walkTo(g, goal, arrive, limit)
+            local deadline = os.clock() + math.min(limit, math.max(remaining(), 0))
+            for attempt = 1, 4 do
+                local _, hum, root = getChar()
+                if over(g) or not hum then
                     break
                 end
-                hum:MoveTo(root.Position + dir * 2)
-                RunService.Heartbeat:Wait()
+                if arrive(root.Position) then
+                    stopWalk()
+                    return true
+                end
+                local obs = blockers(root.Position)
+                local line = findPath(root.Position, goal, obs)
+                if not line then
+                    break
+                end
+                local seg, stuck, aim = 1, false, nil
+                local ref, refT, lastMoveT, lastAim = root.Position, os.clock(), 0, nil
+                while not over(g) and os.clock() < deadline do
+                    local p = root.Position
+                    if arrive(p) or flatDist(p, line[#line]) < 0.6 then
+                        stopWalk()
+                        return arrive(p)
+                    end
+                    while seg < #line - 1 do
+                        local a, b = line[seg], line[seg + 1]
+                        local ab = Vector3.new(b.X - a.X, 0, b.Z - a.Z)
+                        local l2 = ab:Dot(ab)
+                        local t = l2 > 1e-6 and Vector3.new(p.X - a.X, 0, p.Z - a.Z):Dot(ab) / l2 or 1
+                        if t >= 1 or flatDist(p, b) <= 1 then
+                            seg += 1
+                        else
+                            break
+                        end
+                    end
+                    local a, b = line[seg], line[seg + 1]
+                    local ab = Vector3.new(b.X - a.X, 0, b.Z - a.Z)
+                    local l2 = ab:Dot(ab)
+                    local t = l2 > 1e-6 and math.clamp(Vector3.new(p.X - a.X, 0, p.Z - a.Z):Dot(ab) / l2, 0, 1) or 1
+                    local cur, left, k = a:Lerp(b, t), 2, seg
+                    aim = line[#line]
+                    while k < #line do
+                        local d = flatDist(cur, line[k + 1])
+                        if d >= left then
+                            aim = cur:Lerp(line[k + 1], d > 1e-6 and left / d or 1)
+                            break
+                        end
+                        left -= d
+                        cur = line[k + 1]
+                        k += 1
+                    end
+                    if not lastAim or flatDist(aim, lastAim) > 0.3 or os.clock() - lastMoveT > 0.25 then
+                        hum:MoveTo(aim)
+                        lastAim, lastMoveT = aim, os.clock()
+                    end
+                    if os.clock() - refT > 0.8 then
+                        if flatDist(p, ref) < 0.5 then
+                            stuck = true
+                            break
+                        end
+                        ref, refT = p, os.clock()
+                    end
+                    RunService.Heartbeat:Wait()
+                end
+                if not stuck then
+                    break
+                end
+                if attempt >= 2 then
+                    local ahead = root.Position + (Vector3.new(aim.X, root.Position.Y, aim.Z) - root.Position).Unit * 2
+                    local ix, iz = cellOfPoint(ahead)
+                    grid[ix * 1000 + iz] = false
+                    hop(hum)
+                end
+                local out = nearestFree(root.Position, obs)
+                if out then
+                    hum:MoveTo(out)
+                    task.wait(0.4)
+                end
+            end
+            stopWalk()
+            return false
+        end
+
+        local function holding()
+            local e = equipped()
+            return e ~= nil and e.Name == ITEM
+        end
+
+        -- the game's own throw: on touch the interaction button's action while a ball is held, else the InputBegan
+        -- listener (from this script's thread getconnections only gives its function when read as identity 2)
+        local function throw()
+            local thrown = false
+            local ok, button = pcall(function()
+                return InteractionHandler.InteractionButton.StartAction
+            end)
+            if ok and type(button) == "function" and tostring(debug.info(button, "s")):find("SnowballSkirmishHandler", 1, true) then
+                task.spawn(button)
+                return true
+            end
+            if setIdentity then
+                pcall(setIdentity, 2)
+            end
+            pcall(function()
+                for _, c in ipairs(getconnections(game:GetService("UserInputService").InputBegan)) do
+                    local f = c.Function
+                    if f and islclosure(f) and not isexecutorclosure(f)
+                        and tostring(debug.info(f, "s")):find("SnowballSkirmishHandler", 1, true) then
+                        thrown = true
+                        task.spawn(f, { UserInputType = Enum.UserInputType.MouseButton1, KeyCode = Enum.KeyCode.ButtonR2 }, false)
+                    end
+                end
+            end)
+            if setIdentity and UI_IDENTITY then
+                pcall(setIdentity, UI_IDENTITY)
+            end
+            return thrown
+        end
+
+        local function shotClear(from, c)
+            local a = Vector3.new(from.X, from.Y + 1.5, from.Z)
+            local h = workspace:Spherecast(a, 0.6, c.p - a, shotParams)
+            return h == nil or h.Instance:IsDescendantOf(c.o)
+        end
+        -- another citizen nearer and about in line would take the ball instead
+        local function rival(from, c, list)
+            local d = flatDist(from, c.p)
+            local dir = Vector3.new(c.p.X - from.X, 0, c.p.Z - from.Z).Unit
+            for _, o in ipairs(list) do
+                if o.o ~= c.o and o.ready and flatDist(from, o.p) < d
+                    and Vector3.new(o.p.X - from.X, 0, o.p.Z - from.Z).Unit:Dot(dir) > 0.77 then
+                    return true
+                end
+            end
+            return false
+        end
+        -- where to throw at `c` from: here when it already works, else the nearest reachable ground spot with a clear
+        -- line at the middle of the range (turning to face it takes 2-4 studs off, so the spot is that much further).
+        -- A place a throw already failed from is not used again
+        local function throwSpot(root, c, list)
+            local lo, hi = 10, c.up and 17 or 22
+            local ideal = c.up and 14 or 17
+            local here = root.Position
+            local function used(p)
+                for _, q in ipairs(missed[c.o] or {}) do
+                    if flatDist(p, q) < 4 then
+                        return true
+                    end
+                end
+                return false
+            end
+            local d = flatDist(here, c.p)
+            if d >= lo and d <= hi and not used(here) and nearestCitizen(here) >= SAFE and not rival(here, c, list)
+                and shotClear(here, c) then
+                return here
+            end
+            local obs = blockers(here)
+            local cands = {}
+            for _, r in ipairs({ ideal, ideal - 2, ideal + 2, ideal - 4, ideal + 4, lo - 1 }) do
+                for k = 0, 23 do
+                    local a = k * math.pi / 12
+                    local p = Vector3.new(c.p.X + math.cos(a) * r, here.Y, c.p.Z + math.sin(a) * r)
+                    if r <= hi + 1 and freePoint(p, obs) and nearestCitizen(p) >= SAFE and not used(p) then
+                        table.insert(cands, { p = p, s = flatDist(here, p) + math.abs(r - ideal)
+                            + (r < lo and 60 or 0) + (rival(p, c, list) and 40 or 0) })
+                    end
+                end
+            end
+            table.sort(cands, function(a, b)
+                return a.s < b.s
+            end)
+            local unreachable, pathChecks = {}, 0
+            for _, cand in ipairs(cands) do
+                local p = cand.p
+                local y = floorAt(p)
+                local skip = false
+                for _, q in ipairs(unreachable) do
+                    if flatDist(p, q) < 4 then
+                        skip = true
+                        break
+                    end
+                end
+                if y and not skip then
+                    -- clear from the spot and still clear 3 studs further in (where the turn ends)
+                    local from = Vector3.new(p.X, y + 3, p.Z)
+                    local toward = Vector3.new(c.p.X - p.X, 0, c.p.Z - p.Z).Unit
+                    if shotClear(from, c) and shotClear(from + toward * 3, c) then
+                        if findPath(here, p, obs) then
+                            return p
+                        end
+                        table.insert(unreachable, p)
+                        pathChecks += 1
+                        if pathChecks >= 6 then
+                            break
+                        end
+                    end
+                end
             end
         end
-        stopWalk()
-        if not faced then
-            bad[m] = os.clock() + 6
-            return
+
+        -- the citizen to throw at: this side's not yet done (VIPs count 15 studs nearer); with none left there, the
+        -- other side. So the left side is finished first, then the right, and so on
+        local function pickTarget(root, list)
+            for _ = 1, 2 do
+                local best, bs
+                for _, c in ipairs(list) do
+                    if c.side == side and c.ready and not done[c.o] and not (bad[c.o] and bad[c.o] > os.clock()) then
+                        local s = flatDist(root.Position, c.p) - (c.vip and 15 or 0)
+                        if not bs or s < bs then
+                            best, bs = c, s
+                        end
+                    end
+                end
+                if best then
+                    return best
+                end
+                side = side == "left" and "right" or "left"
+                table.clear(done)
+                table.clear(tries)
+                table.clear(missed)
+            end
         end
-        pause(0.05, 0.15)
-        if not snowballClick() then
-            setStatus("Snowball Skirmish: the game's throw was not found")
-            task.wait(1)
-            return
+
+        local function takeBall(g, root, target)
+            local best, model, bs
+            for _, o in ipairs(CollectionService:GetTagged("SnowballSkirmish:SnowballPile")) do
+                local m = liveChild(o, "SnowballPile")
+                if m and (o:GetAttribute("Count") or 5) > 0 and not o:GetAttribute("Disabled") and not o:GetAttribute("Destroying")
+                    and not (bad[o] and bad[o] > os.clock()) and o.Position.Y - gy <= 2 then
+                    local s = flatDist(root.Position, o.Position) + (target and flatDist(o.Position, target.p) * 0.6 or 0)
+                    if not bs or s < bs then
+                        best, model, bs = o, m, s
+                    end
+                end
+            end
+            if not best then
+                setStatus("Snowball Skirmish: waiting for a snowball pile (" .. timeText() .. ")")
+                task.wait(0.3)
+                return
+            end
+            setStatus("Snowball Skirmish: getting a snowball (" .. tasksText() .. ", " .. timeText() .. ")")
+            if flatDist(root.Position, best.Position) > 7 then
+                local obs = blockers()
+                local spot = nearestFree(Vector3.new(best.Position.X, root.Position.Y, best.Position.Z), obs, function(q)
+                    return nearestCitizen(q) >= SAFE and flatDist(q, best.Position) <= 6.5
+                end)
+                if not (spot and walkTo(g, spot, function(p)
+                    return flatDist(p, best.Position) <= 6.5 and nearestCitizen(p) >= TOO_CLOSE
+                end, flatDist(root.Position, spot) / 8 + 4)) then
+                    if not over(g) then
+                        bad[best] = os.clock() + 8
+                    end
+                    return
+                end
+            end
+            if over(g) or not interact(model, "I_Take") then
+                bad[best] = os.clock() + 4
+                return
+            end
+            local t0 = os.clock()
+            while not holding() and os.clock() - t0 < 2 and not over(g) do
+                task.wait(0.05)
+            end
+            if not holding() then
+                bad[best] = os.clock() + 6
+            end
         end
-        local t0 = os.clock()
-        repeat
-            task.wait(0.05)
-        until not alive(g) or os.clock() - t0 > 2 or m:GetAttribute("Hit") == true
-        if not m:GetAttribute("Hit") then
-            bad[m] = os.clock() + 8
+
+        local function failed(c)
+            tries[c.o] = (tries[c.o] or 0) + 1
+            if tries[c.o] >= 3 then
+                done[c.o] = true -- given up until the next pass over this side
+            end
         end
-        pause(0.1, 0.25)
-    end
+
+        local function throwAt(g, root, hum, c, list)
+            local spot = throwSpot(root, c, list)
+            if not spot then
+                bad[c.o] = os.clock() + 3
+                failed(c)
+                return
+            end
+            local far = flatDist(root.Position, spot)
+            -- a throw that can't happen before the round ends is not started
+            if far / 10 + 1 > remaining() then -- (WalkSpeed 10 in the area)
+                setStatus("Snowball Skirmish: round ending (" .. timeText() .. ")")
+                task.wait(0.2)
+                return
+            end
+            setStatus("Snowball Skirmish: " .. side .. " side, " .. (c.vip and "a VIP" or "a citizen")
+                .. (c.up and " on the fort" or "") .. " (" .. tasksText() .. ", " .. timeText() .. ")")
+            local function standing()
+                return c.m.Parent == c.o and not c.m:GetAttribute("Hit")
+            end
+            if far > 1 and not walkTo(g, spot, function(p)
+                return flatDist(p, spot) <= 1 or not standing()
+            end, far / 6 + 5) then
+                if not over(g) then
+                    failed(c)
+                end
+                return
+            end
+            if over(g) or not standing() then
+                return
+            end
+            -- face it: a short step toward it until the character looks right at it
+            local function off()
+                local d = Vector3.new(c.p.X - root.Position.X, 0, c.p.Z - root.Position.Z).Unit
+                local look = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z).Unit
+                return math.deg(math.acos(math.clamp(look:Dot(d), -1, 1))), d
+            end
+            local t0 = os.clock()
+            local nearest = c.up and 7.5 or TOO_CLOSE -- (a fort citizen was missed from 6, hit from 7.6)
+            while os.clock() - t0 < 1.2 and not over(g) and flatDist(root.Position, c.p) > nearest do
+                local angle, d = off()
+                if angle <= 8 then
+                    break
+                end
+                hum:MoveTo(root.Position + d * 1.2)
+                RunService.Heartbeat:Wait()
+            end
+            stopWalk()
+            task.wait(0.1)
+            if over(g) or not standing() or not holding() then
+                return
+            end
+            local function missedHere()
+                missed[c.o] = missed[c.o] or {}
+                table.insert(missed[c.o], root.Position)
+                failed(c)
+            end
+            if off() > 15 or flatDist(root.Position, c.p) > 29 or not shotClear(root.Position, c) then
+                missedHere()
+                return
+            end
+            local before = {}
+            for _, o in ipairs(citizens()) do
+                if o.ready then
+                    before[o.m] = o
+                end
+            end
+            if not throw() then
+                setStatus("Snowball Skirmish: the game's throw was not found")
+                task.wait(0.5)
+                return
+            end
+            local got
+            t0 = os.clock()
+            while not got and os.clock() - t0 < 1.6 and alive(g) do
+                for m, o in pairs(before) do
+                    if m:GetAttribute("Hit") then
+                        got = o
+                        break
+                    end
+                end
+                task.wait(0.05)
+            end
+            if got then
+                lastGood = os.clock()
+                if got.side == side then
+                    done[got.o] = true
+                end
+            end
+            if not got or got.o ~= c.o then
+                missedHere()
+            end
+            pause(0.15, 0.35)
+        end
+
+        local function step(g, root, hum)
+            local a = assets()
+            local origin = a and a:FindFirstChild("Origin")
+            local left = remaining()
+            if not (origin and collider()) or left <= 0 then
+                task.wait(0.2)
+                return
+            end
+            gy = origin.Position.Y
+            -- a new round starts on the left side with everything fresh
+            if left > lastLeft + 5 or gridKey ~= origin then
+                gridKey = origin
+                table.clear(grid)
+                table.clear(done)
+                table.clear(tries)
+                table.clear(bad)
+                side, lastGood = "left", os.clock()
+            end
+            lastLeft = left
+            if autoJumpWas == nil then
+                autoJumpWas = hum.AutoJumpEnabled
+            end
+            hum.AutoJumpEnabled = false -- (mobile: no automatic hop onto rocks)
+            refreshFilters()
+            -- nothing hit for 25 s: forget what was ruled out and look at the ground again
+            if os.clock() - lastGood > 25 then
+                table.clear(grid)
+                table.clear(done)
+                table.clear(tries)
+                table.clear(bad)
+                side = side == "left" and "right" or "left"
+                lastGood = os.clock()
+            end
+            -- too close to a citizen, or up on something: back to clear ground first
+            local under = floorAt(root.Position)
+            if nearestCitizen(root.Position) < TOO_CLOSE or (under and under > gy + 1.8) then
+                local obs = blockers()
+                local spot = nearestFree(root.Position, obs, function(q)
+                    return nearestCitizen(q) >= SAFE
+                end)
+                if spot then
+                    setStatus("Snowball Skirmish: stepping back (" .. timeText() .. ")")
+                    walkTo(g, spot, function(p)
+                        return flatDist(p, spot) <= 1
+                    end, 4)
+                    return
+                end
+            end
+            local list = citizens()
+            local target = pickTarget(root, list)
+            if not holding() then
+                if left > 3 then
+                    takeBall(g, root, target)
+                else
+                    setStatus("Snowball Skirmish: round ending (" .. timeText() .. ")")
+                    task.wait(0.2)
+                end
+            elseif target then
+                throwAt(g, root, hum, target, list)
+            else
+                setStatus("Snowball Skirmish: waiting for a citizen (" .. timeText() .. ")")
+                task.wait(0.2)
+            end
+        end
+
+        local function release()
+            if autoJumpWas ~= nil then
+                local _, hum = getChar()
+                if hum then
+                    hum.AutoJumpEnabled = autoJumpWas
+                end
+                autoJumpWas = nil
+            end
+        end
+
+        return { step = step, release = release }
+    end)()
 
     -- the trick prompt is the game's QTE (MinigameHandler.QTE, 3 s): answered through its own BindableEvent after a short,
     -- human time, only while Skating Spotlight is played here
@@ -22041,7 +22588,7 @@ NC.winter = (function()
     local STEPS = {
         ArcticArt = arcticStep,
         FrostyFriends = frostyStep,
-        SnowballSkirmish = snowballStep,
+        SnowballSkirmish = snow.step,
         SkatingSpotlight = skatingStep,
     }
 
@@ -22052,6 +22599,9 @@ NC.winter = (function()
                 setQTE(cur == "SkatingSpotlight" and enabled.SkatingSpotlight)
                 if cur ~= "SkatingSpotlight" or not enabled.SkatingSpotlight or not inArea() then
                     setSkateInput(nil)
+                end
+                if cur ~= "SnowballSkirmish" or not enabled.SnowballSkirmish then
+                    snow.release()
                 end
                 if not cur then
                     if ensureArea(g) then
@@ -22107,6 +22657,7 @@ NC.winter = (function()
         W.gen += 1
         setQTE(false)
         setSkateInput(nil)
+        snow.release()
         if was then
             stopWalk()
         end
