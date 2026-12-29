@@ -26503,15 +26503,21 @@ NC.student = (function()
                 return
             end
             if try == 1 and not (ok and weld) and not hum.SeatPart then
-                -- (only its walk speed is 0: a results card is open and closed in a moment, no reason to jump)
-                if waitFor(function()
+                -- (a results card is open and closed in a moment, no reason to jump. Without one it is a station, left with a
+                -- jump: seen live, its walk speed was set back instead and the character stayed at a balance scale)
+                local card = false
+                pcall(function()
+                    local gui = LocalPlayer.PlayerGui.MainGUI
+                    card = gui.MusicResult.Visible
+                    for _, c in ipairs(gui:GetChildren()) do
+                        card = card or c.Name:find("ClassResultsPopup", 1, true) ~= nil
+                    end
+                end)
+                if card and waitFor(function()
                     return hum.WalkSpeed > 0
-                end, 1.5, alive) or not alive() then
+                end, 2, alive) or not alive() then
                     return
                 end
-                LocalPlayer:SetAttribute("OverrideWalkSpeed", nil)
-                hum.WalkSpeed = speed
-                return
             end
             if try > 1 and hum.WalkSpeed == 0 and not (ok and weld) and not hum.SeatPart then
                 -- (seen live after the yoga mats: the class was over, nothing held the character, but the game's speed of 0
@@ -26522,6 +26528,9 @@ NC.student = (function()
             end
             if try < 3 then
                 hum.Jump = true
+                if not hum.SeatPart and hum.FloorMaterial ~= Enum.Material.Air then -- (the controls take Jump back every frame)
+                    hum:ChangeState(Enum.HumanoidStateType.Jumping)
+                end
             else
                 pcall(function()
                     JobHandler.Modules.CharacterHandler:Detach()
@@ -26748,22 +26757,43 @@ NC.student = (function()
                 end
             end
         end
-        local function using()
-            local _, hum = getChar()
-            return hum and hum.WalkSpeed == 0
+        -- the scale the character is at, by the game's own note of it (the server can be slow to give it: seen live, it came
+        -- after the script had gone on to the next one)
+        local function mine()
+            local reg = getInteractRegistry()
+            for _, s in ipairs(list) do
+                local entry = reg and reg[s]
+                local make = entry and type(entry[1]) == "table" and entry[1][1]
+                local note = make and upvalueWith(make, "unlockedWalkSpeed")
+                if note then
+                    local name = note.claimedStationName
+                    for _, other in ipairs(name and list or {}) do
+                        if other.Name == name then
+                            return other
+                        end
+                    end
+                    return
+                end
+            end
         end
-        local scale
-        for _, s in ipairs(nearest(list, posOf)) do
+        local function using()
+            return mine() ~= nil
+        end
+        local scale = mine()
+        for _, s in ipairs(scale and {} or nearest(list, posOf)) do
             if not alive() then
                 return
             end
             status("In class: Science, walking to a balance scale")
             if prompt(s) and walkNear(posOf(s), alive, 4) then
                 local cb = prompt(s)
-                if cb and press(cb) and waitFor(using, 4, alive) then
-                    scale = s
-                    break
+                if cb and press(cb) then
+                    waitFor(using, 6, alive)
                 end
+            end
+            scale = mine()
+            if scale then
+                break
             end
         end
         if not scale then
@@ -26772,7 +26802,11 @@ NC.student = (function()
             return
         end
         rest(0.5, 0.7, alive) -- (the camera moves to the scale)
-        local p = puzzleOf(scale)
+        local p
+        waitFor(function()
+            p = puzzleOf(scale)
+            return p ~= nil
+        end, 3, alive)
         while p and alive() and using() and task_() == "T_BalanceScale" do
             status("In class: Science, balancing the scale")
             local sum = 0
