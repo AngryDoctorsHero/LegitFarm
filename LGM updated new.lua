@@ -441,6 +441,30 @@ local function computePath(from, to, noJump, timeout)
 end
 
 local NC = { parts = {}, conns = {}, model = nil, time = 0, carOk = false }
+-- fires a game button's connection. Seen live on Delta (mobile): code started with connection:Fire() never goes on after its
+-- first wait (Go To School stood on a blue loading screen), firesignal does. Tested once, a PC executor keeps Fire
+function NC.fireLikeGame(signal, connection, ...)
+    if NC.fireWaits == nil then
+        NC.fireWaits = true
+        pcall(function()
+            local test, went = Instance.new("BindableEvent"), false
+            test.Event:Connect(function()
+                task.wait()
+                went = true
+            end)
+            getconnections(test.Event)[1]:Fire()
+            task.wait(0.25)
+            NC.fireWaits = went
+            test:Destroy()
+        end)
+    end
+    if not NC.fireWaits and firesignal then
+        return pcall(firesignal, signal, ...)
+    end
+    return pcall(function(...)
+        connection:Fire(...)
+    end, ...)
+end
 -- (Janitor, Student Farm) the game's paths run right along walls and corners: every point between the start and the goal is
 -- moved up to 5 studs away from what is beside it, in a doorway to its middle. Never off its floor or through anything.
 -- Then straight lines instead of the many small turns (seen live: the character flinched while walking), corners rounded
@@ -8447,7 +8471,15 @@ NC.mood = (function()
                     setToggle(false)
                     finishing = false
                     stopWalk()
-                    status(doneText())
+                    if M.needs(10) then -- (seen live: no furniture around, nothing was refilled and it still said 100%)
+                        local low = {}
+                        for _, n in ipairs(MOODS) do
+                            table.insert(low, string.format("%s %d%%", n, math.floor(moodValue(n) or 0)))
+                        end
+                        status("Not all moods could be refilled: " .. table.concat(low, ", "))
+                    else
+                        status(doneText())
+                    end
                 end
             end)
             if not ok then
@@ -8521,9 +8553,9 @@ NC.mood = (function()
     function M.isOn()
         return on
     end
-    function M.needs()
+    function M.needs(below) -- (below: only when it is at least that much under its target)
         for _, n in ipairs(MOODS) do
-            if not reached(n) then
+            if not reached(n) and (not below or (moodValue(n) or 0) <= target[n] - below) then
                 return true
             end
         end
@@ -11496,7 +11528,9 @@ NC.shared = (function()
             end
         end
         if playerFrame then
-            playerFrame.Visible = #list > 0
+            withUiIdentity(function() -- (Delta mobile: not allowed after a call into the game)
+                playerFrame.Visible = #list > 0
+            end)
         end
         -- while Auto Store runs the target is kept (the loop waits for access), it never turns itself off
         if target and not (target.Parent and access[target]) and not (storing or finishing) then
@@ -11668,7 +11702,9 @@ NC.shared = (function()
         local r = fridgeLog.rows[name]
         if r then
             if r.frame then
-                r.frame.Visible = true
+                withUiIdentity(function() -- (Delta mobile: not allowed after a call into the game)
+                    r.frame.Visible = true
+                end)
             end
             return r
         end
@@ -11703,7 +11739,9 @@ NC.shared = (function()
         for _, r in pairs(fridgeLog.rows) do
             r.active = false
             if r.frame then
-                r.frame.Visible = false
+                withUiIdentity(function() -- (Delta mobile: not allowed after a call into the game)
+                    r.frame.Visible = false
+                end)
             end
         end
     end
@@ -11719,7 +11757,9 @@ NC.shared = (function()
         end
         withUiIdentity(function()
             if fridgeLog.headerFrame then
-                fridgeLog.headerFrame.Visible = true
+                withUiIdentity(function() -- (Delta mobile: not allowed after a call into the game)
+                    fridgeLog.headerFrame.Visible = true
+                end)
             end
             if fridgeLog.header then
                 fridgeLog.header:Set("Fridge log (" .. owner.DisplayName .. "'s fridge): before → after storing")
@@ -11822,7 +11862,9 @@ NC.shared = (function()
         withUiIdentity(function()
             for _, r in pairs(logTab.rows) do
                 if r.frame then
-                    r.frame.Visible = false
+                    withUiIdentity(function() -- (Delta mobile: not allowed after a call into the game)
+                        r.frame.Visible = false
+                    end)
                 end
             end
             for _, name in ipairs(foodsList) do
@@ -11861,7 +11903,9 @@ NC.shared = (function()
                     logTab.rows[name] = r
                 end
                 if r.frame then
-                    r.frame.Visible = true
+                    withUiIdentity(function() -- (Delta mobile: not allowed after a call into the game)
+                        r.frame.Visible = true
+                    end)
                 end
                 local text
                 if plr then
@@ -11925,7 +11969,9 @@ NC.shared = (function()
                 end
                 if r then
                     if r.frame then
-                        r.frame.Visible = ev ~= nil
+                        withUiIdentity(function() -- (Delta mobile: not allowed after a call into the game)
+                            r.frame.Visible = ev ~= nil
+                        end)
                     end
                     if ev then
                         r.label:Set(string.format("%s - %s: %d → %d, %s", os.date("%b %d %I:%M %p", ev.t or 0), ev.f, ev.a, ev.b, ev.r))
@@ -12148,7 +12194,9 @@ NC.shared = (function()
                 local text = "Tray: " .. (has and holding() or 0)
                 if trayFrame and vis ~= lastVis then
                     lastVis = vis
-                    trayFrame.Visible = vis
+                    withUiIdentity(function() -- (Delta mobile: not allowed after a call into the game)
+                        trayFrame.Visible = vis
+                    end)
                 end
                 if vis and text ~= lastText then
                     lastText = text
@@ -26700,9 +26748,7 @@ NC.student = (function()
         local ok, list = pcall(getconnections, signal)
         for _, c in ipairs(ok and list or {}) do
             if safe(c.Function) then
-                pcall(function(...)
-                    c:Fire(...)
-                end, ...)
+                NC.fireLikeGame(signal, c, ...)
                 return c
             end
         end
@@ -27666,9 +27712,14 @@ NC.student = (function()
                         if cb and press(cb) then
                             turn += 1
                             playedAt[prop.Name] = turn
-                            local pressedAt = 0
+                            local pressedAt, askedAt = 0, os.clock()
                             asking = true
+                            -- (one request at a time: the server's answer can take a while, seen live 16 s. Pressing the next
+                            -- instrument meanwhile only made a pile of questions, two minutes without a song)
                             waitFor(function()
+                                if os.clock() - askedAt > 5 and not Music.playingInstrument then
+                                    status("Extracurricular: waiting for the game to give the " .. prop.Name:gsub("^Band ", ""))
+                                end
                                 local yes = os.clock() - pressedAt > 1.2 and boxButton("B_Yes")
                                 if yes then -- (again when it is still there: a click while it opens is lost)
                                     rest(0.4, 0.7, alive)
@@ -27682,7 +27733,7 @@ NC.student = (function()
                                 end
                                 -- (the question can still come after a message that was in front of it)
                                 return Music.playingInstrument ~= nil or busy and not yes and os.clock() - math.max(busy, pressedAt) > 2.5
-                            end, 9, alive)
+                            end, 45, alive)
                             if alive() then
                                 asking = false
                             end
@@ -27799,7 +27850,8 @@ NC.student = (function()
         local ok, playing = pcall(function()
             return require(M2.SchoolHandler.MusicHandler).playingInstrument
         end)
-        return not (ok and playing) and (NC.mood.needs() or NC.mood.isOn())
+        -- (only when one of them is well below its target: they were just refilled by hand otherwise)
+        return not (ok and playing) and (NC.mood.needs(20) or NC.mood.isOn())
     end
     local function refillMoods(alive)
         moodsDone = true
@@ -27807,7 +27859,12 @@ NC.student = (function()
         standUp(alive)
         local _, _, root = getChar()
         local from = root and root.Position
-        if state.isOnSchoolGrounds and from and alive() then
+        -- (from wherever the character is, only not when it is on its plot already. Seen live: turned on at a job far away it
+        -- tried to refill right there)
+        local plots = workspace:FindFirstChild("Plots")
+        local ground = NC.plotGroundPart(plots and plots:FindFirstChild("Plot_" .. LocalPlayer.Name))
+        local home = ground and from and flat(ground.Position, from) < math.max(ground.Size.X, ground.Size.Z) * 0.6
+        if from and not home and alive() then
             task.spawn(pcall, function()
                 require(PlayerModules:WaitForChild("HouseHandler")):ToPlot(LocalPlayer)
             end)
